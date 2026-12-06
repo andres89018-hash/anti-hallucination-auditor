@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "anti-hallucination-auditor"
+version = "0.1.0"
+description = "CLI & agentic auditor to flag unsourced claims and hallucinations in AI-generated text."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+authors = [{ name = "Andrés Valero" }]
+requires-python = ">=3.10"
+dependencies = []
+keywords = ["ai", "hallucination", "verification", "audit", "cli", "agents"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: Apache Software License",
+  "Programming Language :: Python :: 3",
+  "Topic :: Text Processing",
+]
+
+[project.scripts]
+ahaudit = "ahaudit.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/andres89018-hash/anti-hallucination-auditor"
+Repository = "https://github.com/andres89018-hash/anti-hallucination-auditor"
+
+[tool.setuptools.packages.find]
+where = ["src"]
