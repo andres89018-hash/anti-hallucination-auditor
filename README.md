@@ -1,58 +1,56 @@
 # `anti-hallucination-auditor` (`ahaudit`)
 
-Lightweight Python CLI & agentic gate that flags unsourced high-risk claims and hallucination patterns in AI-generated text. Zero external dependencies, zero API keys required.
-
-## Why It Exists
-
-LLMs sound equally confident when citing verified data and when inventing percentages, dates, URLs, quotes, or legal references. `ahaudit` gives humans and AI agents a fast pre-flight check before publishing reports, pitches, docs, or code summaries.
+Lightweight Python CLI & agentic gate that flags unsourced high-risk claims and hallucination patterns in AI-generated text, single files, or entire repositories/vaults. Zero external dependencies, zero API keys required.
 
 ## Install
 
 ```sh
 pip install -e .
 # or run without global install:
-uvx --from . ahaudit --help
+PYTHONPATH=src python -m ahaudit.cli --help
 ```
 
 ## Usage
 
 ```sh
-# 1. Audit a file (human-readable table + risk score)
+# 1. Audit a single file (human-readable table + risk score)
 ahaudit draft.md
 
-# 2. Audit from stdin as JSON (for AI agents & CI gates)
+# 2. Batch-scan a folder / repo / vault
+ahaudit scan-dir ./docs --ext .md,.txt --report audit-report.md
+
+# 3. Batch-scan as JSON with CI gate (exit code 2 if max_risk_score > 39)
+ahaudit scan-dir ./docs --ext .md,.txt --json --fail-above 39
+
+# 4. Use custom/disabled rules via JSON
+ahaudit scan-dir ./docs --rules rules.json --report audit-report.md
+
+# 5. Audit from stdin as JSON (for AI agents)
 cat draft.md | ahaudit --stdin --json
 
-# 3. Fail pipeline if risk_score exceeds threshold (exit code 2)
-ahaudit draft.md --json --fail-above 39
-
-# 4. Generate a ready-to-paste LLM verification prompt (PB-004)
+# 6. Generate a ready-to-paste LLM verification prompt
 ahaudit draft.md --prompt-only
 ```
 
-## Two Audit Modes
+## Custom Rules (`--rules rules.json`)
 
-| Mode | Requires API Key | Output | Best For |
-|---|---|---|---|
-| **Offline Deterministic** *(default)* | No | `HECHO_CON_FUENTE` / `INFERENCIA` / `SUPOSICION_SIN_FUENTE`, signals, `risk_score` (`0-100`) | Fast local/CI/agent pre-flight checks |
-| **LLM Prompt** (`--prompt-only`) | No (outputs prompt) | Structured PB-004 verification prompt ready for any model | Deep semantic review & rewrite with `[DATO PENDIENTE: ...]` |
-
-## Risk Signals Detected Offline
-
-- `numeric_metric`: percentages, currency values, large counts, performance units (`ms`, `GB`, `x`)
-- `date_or_year`: explicit years (`19xx`/`20xx`) and calendar dates
-- `url_or_path`: HTTP/HTTPS URLs and repo paths (`src/...`, `/api/...`)
-- `direct_quote`: quoted text blocks (`"..."`, `«...»`)
-- `authority_or_study`: references to studies, papers, laws, articles, ISO standards, or research firms
-- `absolute_superlative`: unhedged absolutes (`100%`, `always`, `never`, `guaranteed`, `siempre`, `nunca`)
+```json
+{
+  "signals": [
+    { "name": "internal_codename", "pattern": "\\bProject\\s+Apollo\\b", "weight": 25 }
+  ],
+  "disable_signals": ["date_or_year"],
+  "source_patterns": ["\\(verified\\s+by\\s+QA\\)"]
+}
+```
 
 ## Exit Codes
 
 | Code | Meaning |
 |---|---|
-| `0` | Audit completed (and `risk_score <= --fail-above`, if set) |
-| `1` | Input file missing or invalid CLI arguments |
-| `2` | `risk_score > --fail-above` threshold exceeded |
+| `0` | Audit completed (and risk score within `--fail-above`, if set) |
+| `1` | Missing file/directory, invalid rules JSON/regex, or invalid CLI arguments |
+| `2` | `risk_score` (or `max_risk_score` in `scan-dir`) exceeds `--fail-above` |
 
 ## Run Tests
 
@@ -62,4 +60,4 @@ PYTHONPATH=src python -m unittest discover -s tests -v
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Apache License 2.0 — Copyright 2026 Andrés Valero. See [LICENSE](LICENSE).

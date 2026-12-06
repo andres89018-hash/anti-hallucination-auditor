@@ -1,13 +1,17 @@
-"""Deterministic offline claim extractor and hallucination-risk classifier."""
+"""Deterministic offline claim extractor, directory scanner, and hallucination-risk classifier."""
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import asdict, dataclass
-from typing import Literal
+from pathlib import Path
+from typing import Iterable, Literal
 
 ClaimCategory = Literal["HECHO_CON_FUENTE", "INFERENCIA", "SUPOSICION_SIN_FUENTE"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+
+_SKIP_DIRS: set[str] = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"}
 
 _SIGNAL_WEIGHTS: dict[str, int] = {
     "authority_or_study": 22,
@@ -104,6 +108,89 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-ZÁÉÍÓÚÑ\"«“\[0-9])
 
 
 @dataclass(frozen=True)
+class RuleSet:
+    """Configurable signal patterns, weights, and source-evidence patterns."""
+
+    signal_patterns: list[tuple[str, re.Pattern[str]]]
+    signal_weights: dict[str, int]
+    source_patterns: list[re.Pattern[str]]
+
+
+def default_rules() -> RuleSet:
+    return RuleSet(
+        signal_patterns=list(_SIGNAL_PATTERNS),
+        signal_weights=dict(_SIGNAL_WEIGHTS),
+        source_patterns=[_SOURCE_EVIDENCE_RE],
+    )
+
+
+def load_rules(path: str | Path) -> RuleSet:
+    """Load custom rules JSON file and merge with built-in defaults.
+
+    Supported JSON keys:
+      - signals: [{"name": str, "pattern": str, "weight": int (optional, default 15)}]
+      - disable_signals: [str, ...]
+      - source_patterns: [str, ...]
+    """
+    rule_path = Path(path)
+    if not rule_path.is_file():
+        raise FileNotFoundError(f"rules file not found: {path}")
+
+    try:
+        raw = json.loads(rule_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in rules file {path}: {exc}") from exc
+
+    if not isinstance(raw, dict):
+        raise ValueError("rules JSON root must be an object")
+
+    disabled = set(raw.get("disable_signals", []))
+    if not all(isinstance(x, str) for x in disabled):
+        raise ValueError("'disable_signals' must be a list of strings")
+
+    patterns: list[tuple[str, re.Pattern[str]]] = [
+        (name, pat) for name, pat in _SIGNAL_PATTERNS if name not in disabled
+    ]
+    weights: dict[str, int] = {k: v for k, v in _SIGNAL_WEIGHTS.items() if k not in disabled}
+
+    custom_signals = raw.get("signals", [])
+    if not isinstance(custom_signals, list):
+        raise ValueError("'signals' must be a list of objects")
+
+    for entry in custom_signals:
+        if not isinstance(entry, dict) or "name" not in entry or "pattern" not in entry:
+            raise ValueError("each signal rule requires 'name' and 'pattern'")
+        name = str(entry["name"]).strip()
+        pattern_str = str(entry["pattern"])
+        weight = int(entry.get("weight", 15))
+        if not name:
+            raise ValueError("signal 'name' cannot be empty")
+        try:
+            compiled = re.compile(pattern_str, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"invalid regex for signal '{name}': {exc}") from exc
+        patterns = [(n, p) for n, p in patterns if n != name]
+        patterns.append((name, compiled))
+        weights[name] = max(1, min(100, weight))
+
+    source_patterns: list[re.Pattern[str]] = [_SOURCE_EVIDENCE_RE]
+    extra_sources = raw.get("source_patterns", [])
+    if not isinstance(extra_sources, list):
+        raise ValueError("'source_patterns' must be a list of regex strings")
+    for src_pat in extra_sources:
+        try:
+            source_patterns.append(re.compile(str(src_pat), re.IGNORECASE))
+        except re.error as exc:
+            raise ValueError(f"invalid regex in 'source_patterns': {exc}") from exc
+
+    return RuleSet(
+        signal_patterns=patterns,
+        signal_weights=weights,
+        source_patterns=source_patterns,
+    )
+
+
+@dataclass(frozen=True)
 class ClaimFinding:
     line: int
     category: ClaimCategory
@@ -132,6 +219,45 @@ class AuditReport:
         }
 
 
+@dataclass(frozen=True)
+class FileAuditEntry:
+    file: str
+    report: AuditReport
+
+    def to_dict(self) -> dict[str, object]:
+        data = self.report.to_dict()
+        data["file"] = self.file
+        return data
+
+
+@dataclass(frozen=True)
+class DirectoryAuditReport:
+    directory: str
+    extensions: list[str]
+    files_scanned: int
+    files_with_findings: int
+    max_risk_score: int
+    avg_risk_score: int
+    risk_level: RiskLevel
+    total_claims: int
+    counts: dict[ClaimCategory, int]
+    files: list[FileAuditEntry]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "directory": self.directory,
+            "extensions": list(self.extensions),
+            "files_scanned": self.files_scanned,
+            "files_with_findings": self.files_with_findings,
+            "max_risk_score": self.max_risk_score,
+            "avg_risk_score": self.avg_risk_score,
+            "risk_level": self.risk_level,
+            "total_claims": self.total_claims,
+            "counts": dict(self.counts),
+            "files": [f.to_dict() for f in self.files],
+        }
+
+
 def _extract_statements(text: str) -> list[tuple[int, str]]:
     statements: list[tuple[int, str]] = []
     in_fence = False
@@ -154,16 +280,16 @@ def _extract_statements(text: str) -> list[tuple[int, str]]:
     return statements
 
 
-def _detect_signals(statement: str) -> list[str]:
+def _detect_signals(statement: str, rules: RuleSet) -> list[str]:
     matched: list[str] = []
-    for name, pattern in _SIGNAL_PATTERNS:
+    for name, pattern in rules.signal_patterns:
         if pattern.search(statement):
             matched.append(name)
     return matched
 
 
-def _classify_statement(statement: str) -> ClaimCategory:
-    if _SOURCE_EVIDENCE_RE.search(statement):
+def _classify_statement(statement: str, rules: RuleSet) -> ClaimCategory:
+    if any(pat.search(statement) for pat in rules.source_patterns):
         return "HECHO_CON_FUENTE"
     if _INFERENCE_RE.search(statement):
         return "INFERENCIA"
@@ -180,8 +306,9 @@ def _risk_level(score: int) -> RiskLevel:
     return "LOW"
 
 
-def audit_text(text: str) -> AuditReport:
+def audit_text(text: str, rules: RuleSet | None = None) -> AuditReport:
     """Audit text offline using deterministic claim & source heuristics."""
+    active_rules = rules if rules is not None else default_rules()
     visible_placeholders = len(_PLACEHOLDER_RE.findall(text))
     findings: list[ClaimFinding] = []
     counts: dict[ClaimCategory, int] = {
@@ -192,18 +319,17 @@ def audit_text(text: str) -> AuditReport:
 
     unsourced_weight = 0
     for line_no, stmt in _extract_statements(text):
-        # Statements already downgraded with an explicit placeholder are handled transparently.
         stmt_without_placeholder = _PLACEHOLDER_RE.sub("", stmt).strip()
         if not stmt_without_placeholder:
             continue
-        signals = _detect_signals(stmt_without_placeholder)
+        signals = _detect_signals(stmt_without_placeholder, active_rules)
         if not signals:
             continue
-        category = _classify_statement(stmt_without_placeholder)
+        category = _classify_statement(stmt_without_placeholder, active_rules)
         counts[category] += 1
         placeholder: str | None = None
         if category == "SUPOSICION_SIN_FUENTE":
-            unsourced_weight += sum(_SIGNAL_WEIGHTS.get(sig, 10) for sig in signals)
+            unsourced_weight += sum(active_rules.signal_weights.get(sig, 10) for sig in signals)
             placeholder = f"[DATO PENDIENTE: verificar {', '.join(signals)} contra fuente primaria]"
         elif category == "INFERENCIA":
             unsourced_weight += 4
@@ -234,3 +360,138 @@ def audit_text(text: str) -> AuditReport:
         visible_placeholders=visible_placeholders,
         findings=findings,
     )
+
+
+def _normalize_extensions(extensions: Iterable[str]) -> list[str]:
+    result: list[str] = []
+    for ext in extensions:
+        cleaned = ext.strip().lower()
+        if not cleaned:
+            continue
+        if not cleaned.startswith("."):
+            cleaned = "." + cleaned
+        if cleaned not in result:
+            result.append(cleaned)
+    return result or [".md", ".txt"]
+
+
+def audit_directory(
+    directory: str | Path,
+    extensions: Iterable[str] = (".md", ".txt"),
+    rules: RuleSet | None = None,
+) -> DirectoryAuditReport:
+    """Recursively audit all matching files in a directory."""
+    root = Path(directory)
+    if not root.exists():
+        raise FileNotFoundError(f"directory not found: {directory}")
+    if not root.is_dir():
+        raise NotADirectoryError(f"not a directory: {directory}")
+
+    norm_exts = _normalize_extensions(extensions)
+    active_rules = rules if rules is not None else default_rules()
+
+    matched_files: list[Path] = []
+    for path in sorted(root.rglob("*")):
+        if any(part in _SKIP_DIRS for part in path.relative_to(root).parts):
+            continue
+        if path.is_file() and path.suffix.lower() in norm_exts:
+            matched_files.append(path)
+
+    entries: list[FileAuditEntry] = []
+    total_counts: dict[ClaimCategory, int] = {
+        "HECHO_CON_FUENTE": 0,
+        "INFERENCIA": 0,
+        "SUPOSICION_SIN_FUENTE": 0,
+    }
+    total_claims = 0
+    scores: list[int] = []
+
+    for fpath in matched_files:
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        rep = audit_text(text, rules=active_rules)
+        rel = fpath.relative_to(root).as_posix()
+        entries.append(FileAuditEntry(file=rel, report=rep))
+        scores.append(rep.risk_score)
+        total_claims += rep.total_claims
+        for cat in total_counts:
+            total_counts[cat] += rep.counts[cat]
+
+    max_score = max(scores) if scores else 0
+    avg_score = round(sum(scores) / len(scores)) if scores else 0
+    files_with_findings = sum(1 for e in entries if e.report.total_claims > 0)
+
+    return DirectoryAuditReport(
+        directory=root.as_posix(),
+        extensions=norm_exts,
+        files_scanned=len(entries),
+        files_with_findings=files_with_findings,
+        max_risk_score=max_score,
+        avg_risk_score=avg_score,
+        risk_level=_risk_level(max_score),
+        total_claims=total_claims,
+        counts=total_counts,
+        files=entries,
+    )
+
+
+def format_markdown_report_single(report: AuditReport, file_label: str = "stdin") -> str:
+    """Export a single-file AuditReport as a clean Markdown document."""
+    lines = [
+        f"# Anti-Hallucination Audit Report: `{file_label}`",
+        "",
+        f"- **Risk Score:** `{report.risk_score}/100` (`{report.risk_level}`)",
+        f"- **Total Claims:** {report.total_claims}",
+        f"- **HECHO_CON_FUENTE:** {report.counts['HECHO_CON_FUENTE']}",
+        f"- **INFERENCIA:** {report.counts['INFERENCIA']}",
+        f"- **SUPOSICION_SIN_FUENTE:** {report.counts['SUPOSICION_SIN_FUENTE']}",
+        f"- **Placeholders visibles:** {report.visible_placeholders}",
+        "",
+    ]
+    if not report.findings:
+        lines.append("No high-risk verifiable claims detected.")
+        return "\n".join(lines) + "\n"
+
+    lines.extend([
+        "## Findings",
+        "",
+        "| File | Line | Category | Signals | Claim |",
+        "|---|---:|---|---|---|",
+    ])
+    for f in report.findings:
+        safe_text = f.text.replace("|", "\\|").replace("\n", " ")
+        lines.append(f"| `{file_label}` | {f.line} | `{f.category}` | `{','.join(f.signals)}` | {safe_text} |")
+    return "\n".join(lines) + "\n"
+
+
+def format_markdown_report_directory(report: DirectoryAuditReport) -> str:
+    """Export a DirectoryAuditReport as a clean Markdown document with file+line findings table."""
+    lines = [
+        f"# Anti-Hallucination Batch Audit Report: `{report.directory}`",
+        "",
+        f"- **Files Scanned:** {report.files_scanned} (with findings: {report.files_with_findings})",
+        f"- **Extensions:** `{', '.join(report.extensions)}`",
+        f"- **Max Risk Score:** `{report.max_risk_score}/100` (`{report.risk_level}`) | **Avg Risk Score:** `{report.avg_risk_score}/100`",
+        f"- **Total Claims:** {report.total_claims} (`HECHO_CON_FUENTE={report.counts['HECHO_CON_FUENTE']}`, `INFERENCIA={report.counts['INFERENCIA']}`, `SUPOSICION_SIN_FUENTE={report.counts['SUPOSICION_SIN_FUENTE']}`)",
+        "",
+    ]
+
+    all_rows: list[str] = []
+    for entry in report.files:
+        for f in entry.report.findings:
+            safe_text = f.text.replace("|", "\\|").replace("\n", " ")
+            all_rows.append(
+                f"| `{entry.file}` | {f.line} | `{f.category}` | `{','.join(f.signals)}` | {safe_text} |"
+            )
+
+    if not all_rows:
+        lines.append("No high-risk verifiable claims detected across scanned files.")
+        return "\n".join(lines) + "\n"
+
+    lines.extend([
+        "## Findings by File & Line",
+        "",
+        "| File | Line | Category | Signals | Claim |",
+        "|---|---:|---|---|---|",
+        *all_rows,
+    ])
+    return "\n".join(lines) + "\n"

@@ -4,11 +4,11 @@ import io
 import json
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from ahaudit.auditor import audit_text
+from ahaudit.auditor import audit_directory, audit_text, load_rules
 from ahaudit.cli import main
 from ahaudit.prompt import build_audit_prompt
 
@@ -64,6 +64,72 @@ class AuditorTests(unittest.TestCase):
         self.assertIn("[DATO PENDIENTE:", prompt)
         self.assertIn("El 90% de los usuarios", prompt)
 
+    def test_custom_rules_add_signal_disable_builtin_and_add_source_pattern(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rules_path = Path(tmpdir) / "rules.json"
+            rules_path.write_text(
+                json.dumps(
+                    {
+                        "signals": [
+                            {"name": "codename_leak", "pattern": r"\bProject\s+Apollo\b", "weight": 30}
+                        ],
+                        "disable_signals": ["date_or_year"],
+                        "source_patterns": [r"\(qa-checked\)"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            rules = load_rules(rules_path)
+            text = (
+                "En 2026 no hubo incidentes.\n"
+                "Project Apollo se lanza mañana.\n"
+                "El 50% de las pruebas pasó (qa-checked).\n"
+            )
+            report = audit_text(text, rules=rules)
+            # Line 1 (2026) ignored because date_or_year is disabled
+            self.assertEqual(report.total_claims, 2)
+            self.assertEqual(report.findings[0].signals, ["codename_leak"])
+            self.assertEqual(report.findings[0].category, "SUPOSICION_SIN_FUENTE")
+            self.assertEqual(report.findings[1].category, "HECHO_CON_FUENTE")
+
+    def test_invalid_rules_json_and_regex_raise_value_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_json = Path(tmpdir) / "bad.json"
+            bad_json.write_text("{not valid json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_rules(bad_json)
+
+            bad_regex = Path(tmpdir) / "bad_regex.json"
+            bad_regex.write_text(
+                json.dumps({"signals": [{"name": "broken", "pattern": "[unclosed"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                load_rules(bad_regex)
+
+    def test_audit_directory_filters_extensions_and_skips_git(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "a.md").write_text("El 95% de los usuarios aprueba.\n", encoding="utf-8")
+            (root / "notes.txt").write_text("Texto limpio sin afirmaciones riesgosas.\n", encoding="utf-8")
+            (root / "ignore.py").write_text("rate = '100%'\n", encoding="utf-8")
+            git_dir = root / ".git"
+            git_dir.mkdir()
+            (git_dir / "leak.md").write_text("Según Gartner en 2026 el 99% falla.\n", encoding="utf-8")
+
+            rep = audit_directory(root, extensions=[".md", ".txt"])
+            self.assertEqual(rep.files_scanned, 2)
+            self.assertEqual(rep.files_with_findings, 1)
+            self.assertEqual([f.file for f in rep.files], ["a.md", "notes.txt"])
+            self.assertGreater(rep.max_risk_score, 0)
+
+    def test_audit_directory_empty_folder(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            rep = audit_directory(tmpdir, extensions=[".md"])
+            self.assertEqual(rep.files_scanned, 0)
+            self.assertEqual(rep.max_risk_score, 0)
+            self.assertEqual(rep.risk_level, "LOW")
+
 
 class CliTests(unittest.TestCase):
     def test_cli_json_and_fail_above(self) -> None:
@@ -90,6 +156,74 @@ class CliTests(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("Base de verificación", out)
         self.assertIn("En 2025 el 40% falló.", out)
+
+    def test_cli_scan_dir_json_and_markdown_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir) / "vault"
+            sub = root / "sub"
+            sub.mkdir(parents=True)
+            (root / "doc1.md").write_text("Línea segura.\nEl 88% de los casos falla.\n", encoding="utf-8")
+            (sub / "doc2.txt").write_text("Según Gartner en 2025 siempre funciona.\n", encoding="utf-8")
+            out_md = Path(tmpdir) / "reports" / "audit.md"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["scan-dir", str(root), "--ext", ".md,.txt", "--json", "--report", str(out_md)])
+
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["files_scanned"], 2)
+            self.assertEqual(payload["files_with_findings"], 2)
+
+            self.assertTrue(out_md.is_file())
+            md_content = out_md.read_text(encoding="utf-8")
+            self.assertIn("| File | Line | Category | Signals | Claim |", md_content)
+            self.assertIn("| `doc1.md` | 2 |", md_content)
+            self.assertIn("| `sub/doc2.txt` | 1 |", md_content)
+
+    def test_cli_scan_dir_fail_above_returns_2(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            (root / "risky.md").write_text("Según Gartner en 2026 el 100% siempre gana.\n", encoding="utf-8")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main(["scan-dir", str(root), "--ext", ".md", "--fail-above", "10"])
+            self.assertEqual(rc, 2)
+            self.assertIn("SCAN-DIR:", buf.getvalue())
+
+    def test_cli_single_file_with_rules_and_report(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft = Path(tmpdir) / "draft.md"
+            draft.write_text("SecretTokenXYZ aparece aquí.\n", encoding="utf-8")
+            rules = Path(tmpdir) / "rules.json"
+            rules.write_text(
+                json.dumps({"signals": [{"name": "secret_token", "pattern": "SecretTokenXYZ", "weight": 45}]}),
+                encoding="utf-8",
+            )
+            out_md = Path(tmpdir) / "single-report.md"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([str(draft), "--rules", str(rules), "--report", str(out_md)])
+            self.assertEqual(rc, 0)
+            self.assertIn("secret_token", buf.getvalue())
+            self.assertIn("| `draft.md` | 1 | `SUPOSICION_SIN_FUENTE` | `secret_token` |", out_md.read_text(encoding="utf-8"))
+
+    def test_cli_missing_directory_and_missing_rules_return_1(self) -> None:
+        err1 = io.StringIO()
+        with redirect_stderr(err1):
+            rc1 = main(["scan-dir", "carpeta-inexistente-xyz"])
+        self.assertEqual(rc1, 1)
+        self.assertIn("error:", err1.getvalue())
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft = Path(tmpdir) / "a.md"
+            draft.write_text("Hola.\n", encoding="utf-8")
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                rc2 = main([str(draft), "--rules", "no-existe-rules.json"])
+            self.assertEqual(rc2, 1)
+            self.assertIn("error:", err2.getvalue())
 
 
 if __name__ == "__main__":

@@ -8,7 +8,16 @@ import sys
 from pathlib import Path
 
 from . import __version__
-from .auditor import AuditReport, audit_text
+from .auditor import (
+    AuditReport,
+    DirectoryAuditReport,
+    RuleSet,
+    audit_directory,
+    audit_text,
+    format_markdown_report_directory,
+    format_markdown_report_single,
+    load_rules,
+)
 from .prompt import build_audit_prompt
 
 
@@ -33,18 +42,125 @@ def _format_human(report: AuditReport) -> str:
     return "\n".join(lines)
 
 
+def _format_human_directory(report: DirectoryAuditReport) -> str:
+    lines = [
+        f"SCAN-DIR: {report.directory} | files={report.files_scanned} "
+        f"| with_findings={report.files_with_findings} "
+        f"| max_risk={report.max_risk_score}/100 ({report.risk_level}) "
+        f"| avg_risk={report.avg_risk_score}/100 | claims={report.total_claims}",
+    ]
+    rows: list[str] = []
+    for entry in report.files:
+        for f in entry.report.findings:
+            safe_text = f.text.replace("|", "\\|")
+            rows.append(
+                f"| {entry.file} | {f.line} | {f.category} | {','.join(f.signals)} | {safe_text} |"
+            )
+    if not rows:
+        lines.append("No high-risk verifiable claims detected.")
+        return "\n".join(lines)
+
+    lines.append("")
+    lines.append("| File | Line | Category | Signals | Claim |")
+    lines.append("|---|---|---|---|---|")
+    lines.extend(rows)
+    return "\n".join(lines)
+
+
+def _write_report(report_path: str, content: str) -> None:
+    out = Path(report_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(content, encoding="utf-8")
+
+
+def _load_optional_rules(rules_path: str | None) -> RuleSet | None:
+    if not rules_path:
+        return None
+    return load_rules(rules_path)
+
+
+def _run_scan_dir(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ahaudit scan-dir",
+        description="Recursively audit all matching files in a directory.",
+    )
+    parser.add_argument("directory", help="Path to directory to scan")
+    parser.add_argument(
+        "--ext",
+        default=".md,.txt",
+        help="Comma-separated file extensions to include (default: .md,.txt)",
+    )
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    parser.add_argument(
+        "--report",
+        default=None,
+        metavar="OUT.md",
+        help="Export clean Markdown findings report to OUT.md",
+    )
+    parser.add_argument(
+        "--rules",
+        default=None,
+        metavar="RULES.json",
+        help="Path to JSON file with custom/disabled risk rules",
+    )
+    parser.add_argument(
+        "--fail-above",
+        type=int,
+        default=None,
+        metavar="SCORE",
+        help="Exit with code 2 if max_risk_score exceeds SCORE (0-100)",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        rules = _load_optional_rules(args.rules)
+        exts = [e.strip() for e in args.ext.split(",") if e.strip()]
+        report = audit_directory(args.directory, extensions=exts, rules=rules)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
+    if args.report:
+        _write_report(args.report, format_markdown_report_directory(report))
+
+    if args.json:
+        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+    else:
+        print(_format_human_directory(report))
+
+    if args.fail_above is not None and report.max_risk_score > args.fail_above:
+        return 2
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "scan-dir":
+        return _run_scan_dir(raw_argv[1:])
+
     parser = argparse.ArgumentParser(
         prog="ahaudit",
-        description="Audit AI-generated text for unsourced claims and hallucination risk.",
+        description="Audit AI-generated text or directories (use `ahaudit scan-dir <dir>`) for unsourced claims.",
     )
-    parser.add_argument("file", nargs="?", help="Path to .md or .txt file to audit")
+    parser.add_argument("file", nargs="?", help="Path to .md or .txt file to audit (or `scan-dir <dir>`)")
     parser.add_argument("--stdin", action="store_true", help="Read input text from stdin")
     parser.add_argument("--json", action="store_true", help="Output structured JSON for agents")
     parser.add_argument(
+        "--report",
+        default=None,
+        metavar="OUT.md",
+        help="Export clean Markdown findings report to OUT.md",
+    )
+    parser.add_argument(
+        "--rules",
+        default=None,
+        metavar="RULES.json",
+        help="Path to JSON file with custom/disabled risk rules",
+    )
+    parser.add_argument(
         "--prompt-only",
         action="store_true",
-        help="Print the PB-004 LLM verification prompt (embeds input if provided)",
+        help="Print the LLM verification prompt (embeds input if provided)",
     )
     parser.add_argument(
         "--fail-above",
@@ -55,12 +171,13 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     if args.file and args.stdin:
         parser.error("Cannot combine positional <file> with --stdin.")
 
     text: str | None = None
+    file_label = "stdin"
     if args.stdin:
         text = sys.stdin.read()
     elif args.file:
@@ -68,16 +185,26 @@ def main(argv: list[str] | None = None) -> int:
         if not path.is_file():
             print(f"error: file not found: {args.file}", file=sys.stderr)
             return 1
+        file_label = path.name
         text = path.read_text(encoding="utf-8")
     elif not args.prompt_only:
-        parser.error("Provide <file>, --stdin, or --prompt-only.")
+        parser.error("Provide <file>, --stdin, --prompt-only, or `scan-dir <dir>`.")
 
     if args.prompt_only:
         print(build_audit_prompt(text))
         return 0
 
+    try:
+        rules = _load_optional_rules(args.rules)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
     assert text is not None
-    report = audit_text(text)
+    report = audit_text(text, rules=rules)
+
+    if args.report:
+        _write_report(args.report, format_markdown_report_single(report, file_label=file_label))
 
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
