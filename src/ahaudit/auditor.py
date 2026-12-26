@@ -495,3 +495,96 @@ def format_markdown_report_directory(report: DirectoryAuditReport) -> str:
         *all_rows,
     ])
     return "\n".join(lines) + "\n"
+
+
+def assert_report_invariants(report: AuditReport | DirectoryAuditReport) -> None:
+    """Verify deterministic requires/ensures invariants on an audit report."""
+    if isinstance(report, AuditReport):
+        if not (0 <= report.risk_score <= 100):
+            raise AssertionError(f"risk_score out of bounds: {report.risk_score}")
+        if sum(report.counts.values()) != report.total_claims:
+            raise AssertionError("sum(counts.values()) must equal total_claims")
+        if len(report.findings) != report.total_claims:
+            raise AssertionError("len(findings) must equal total_claims")
+    else:
+        if not (0 <= report.max_risk_score <= 100) or not (0 <= report.avg_risk_score <= 100):
+            raise AssertionError("directory risk scores out of bounds")
+        if sum(report.counts.values()) != report.total_claims:
+            raise AssertionError("directory sum(counts.values()) must equal total_claims")
+        for entry in report.files:
+            assert_report_invariants(entry.report)
+
+
+_SARIF_LEVEL_MAP: dict[ClaimCategory, str] = {
+    "SUPOSICION_SIN_FUENTE": "error",
+    "INFERENCIA": "warning",
+    "HECHO_CON_FUENTE": "note",
+}
+
+
+def format_sarif_report(
+    report: AuditReport | DirectoryAuditReport,
+    file_label: str = "stdin",
+    tool_version: str = "0.2.0",
+) -> dict[str, object]:
+    """Export an AuditReport or DirectoryAuditReport as SARIF 2.1.0 for GitHub Code Scanning."""
+    assert_report_invariants(report)
+    results: list[dict[str, object]] = []
+
+    def _emit_findings(uri: str, findings: list[ClaimFinding]) -> None:
+        for f in findings:
+            results.append(
+                {
+                    "ruleId": f.category,
+                    "level": _SARIF_LEVEL_MAP[f.category],
+                    "message": {
+                        "text": f"[{', '.join(f.signals)}] {f.text}"
+                        + (f" -> {f.suggested_placeholder}" if f.suggested_placeholder else "")
+                    },
+                    "locations": [
+                        {
+                            "physicalLocation": {
+                                "artifactLocation": {"uri": uri},
+                                "region": {"startLine": max(1, f.line)},
+                            }
+                        }
+                    ],
+                }
+            )
+
+    if isinstance(report, AuditReport):
+        _emit_findings(file_label, report.findings)
+    else:
+        for entry in report.files:
+            _emit_findings(entry.file, entry.report.findings)
+
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": "anti-hallucination-auditor",
+                        "version": tool_version,
+                        "informationUri": "https://github.com/andres89018-hash/anti-hallucination-auditor",
+                        "rules": [
+                            {
+                                "id": "SUPOSICION_SIN_FUENTE",
+                                "shortDescription": {"text": "Verifiable claim without primary source evidence"},
+                            },
+                            {
+                                "id": "INFERENCIA",
+                                "shortDescription": {"text": "Inference or estimate requiring verification"},
+                            },
+                            {
+                                "id": "HECHO_CON_FUENTE",
+                                "shortDescription": {"text": "Claim accompanied by source citation"},
+                            },
+                        ],
+                    }
+                },
+                "results": results,
+            }
+        ],
+    }

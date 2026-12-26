@@ -1,0 +1,45 @@
+name: Anti-Hallucination Auditor
+description: Deterministic offline claim & hallucination-risk CI gate with SARIF 2.1.0 export.
+inputs:
+  directory:
+    description: Directory to scan recursively
+    required: false
+    default: "."
+  extensions:
+    description: Comma-separated file extensions
+    required: false
+    default: ".md,.txt"
+  fail-above:
+    description: Fail CI when max_risk_score exceeds this threshold (0-100)
+    required: false
+    default: "40"
+  strict-source:
+    description: Fail CI on any SUPOSICION_SIN_FUENTE regardless of score
+    required: false
+    default: "false"
+  sarif-file:
+    description: Output SARIF 2.1.0 file path
+    required: false
+    default: "ahaudit.sarif"
+runs:
+  using: composite
+  steps:
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install ahaudit
+      shell: bash
+      run: pip install "${{ github.action_path }}"
+    - name: Run deterministic audit
+      shell: bash
+      run: |
+        STRICT_FLAG=""
+        if [ "${{ inputs.strict-source }}" = "true" ]; then
+          STRICT_FLAG="--strict-source"
+        fi
+        ahaudit scan-dir "${{ inputs.directory }}" \
+          --ext "${{ inputs.extensions }}" \
+          --fail-above "${{ inputs.fail-above }}" \
+          --sarif "${{ inputs.sarif-file }}" \
+          $STRICT_FLAG

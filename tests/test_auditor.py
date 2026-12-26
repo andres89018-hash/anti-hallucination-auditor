@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from ahaudit.auditor import audit_directory, audit_text, load_rules
+from ahaudit.auditor import assert_report_invariants, audit_directory, audit_text, format_sarif_report, load_rules
 from ahaudit.cli import main
 from ahaudit.prompt import build_audit_prompt
 
@@ -224,6 +224,30 @@ class CliTests(unittest.TestCase):
                 rc2 = main([str(draft), "--rules", "no-existe-rules.json"])
             self.assertEqual(rc2, 1)
             self.assertIn("error:", err2.getvalue())
+
+    def test_cli_sarif_export_and_strict_source(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft = Path(tmpdir) / "doc con espacios.md"
+            draft.write_text("En 2026 la latencia fue 12ms sin fuente.\n", encoding="utf-8")
+            sarif_out = Path(tmpdir) / "out.sarif"
+
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([str(draft), "--sarif", str(sarif_out), "--strict-source"])
+            self.assertEqual(rc, 2)
+            self.assertTrue(sarif_out.is_file())
+            sarif = json.loads(sarif_out.read_text(encoding="utf-8"))
+            self.assertEqual(sarif["version"], "2.1.0")
+            self.assertEqual(len(sarif["runs"][0]["results"]), 1)
+            self.assertEqual(sarif["runs"][0]["results"][0]["ruleId"], "SUPOSICION_SIN_FUENTE")
+            self.assertEqual(sarif["runs"][0]["results"][0]["locations"][0]["physicalLocation"]["region"]["startLine"], 1)
+
+    def test_report_invariants_hold_for_sarif_and_directory(self) -> None:
+        rep = audit_text("Según Gartner en 2026 el 90% falla.\nEl 50% pasó (fuente: logs).\n")
+        assert_report_invariants(rep)
+        sarif = format_sarif_report(rep, file_label="demo.md")
+        self.assertEqual(sarif["version"], "2.1.0")
+        self.assertEqual(len(sarif["runs"][0]["results"]), 2)
 
 
 if __name__ == "__main__":

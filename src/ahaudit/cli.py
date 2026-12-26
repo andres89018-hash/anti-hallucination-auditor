@@ -12,10 +12,12 @@ from .auditor import (
     AuditReport,
     DirectoryAuditReport,
     RuleSet,
+    assert_report_invariants,
     audit_directory,
     audit_text,
     format_markdown_report_directory,
     format_markdown_report_single,
+    format_sarif_report,
     load_rules,
 )
 from .prompt import build_audit_prompt
@@ -110,24 +112,41 @@ def _run_scan_dir(argv: list[str]) -> int:
         metavar="SCORE",
         help="Exit with code 2 if max_risk_score exceeds SCORE (0-100)",
     )
+    parser.add_argument(
+        "--sarif",
+        default=None,
+        metavar="OUT.sarif",
+        help="Export SARIF 2.1.0 report for GitHub Code Scanning",
+    )
+    parser.add_argument(
+        "--strict-source",
+        action="store_true",
+        help="Exit with code 2 if any SUPOSICION_SIN_FUENTE is detected",
+    )
     args = parser.parse_args(argv)
 
     try:
         rules = _load_optional_rules(args.rules)
         exts = [e.strip() for e in args.ext.split(",") if e.strip()]
         report = audit_directory(args.directory, extensions=exts, rules=rules)
+        assert_report_invariants(report)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     if args.report:
         _write_report(args.report, format_markdown_report_directory(report))
+    if args.sarif:
+        sarif_payload = format_sarif_report(report, tool_version=__version__)
+        _write_report(args.sarif, json.dumps(sarif_payload, ensure_ascii=False, indent=2) + "\n")
 
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(_format_human_directory(report))
 
+    if args.strict_source and report.counts["SUPOSICION_SIN_FUENTE"] > 0:
+        return 2
     if args.fail_above is not None and report.max_risk_score > args.fail_above:
         return 2
     return 0
@@ -169,6 +188,17 @@ def main(argv: list[str] | None = None) -> int:
         metavar="SCORE",
         help="Exit with code 2 if risk_score exceeds SCORE (0-100)",
     )
+    parser.add_argument(
+        "--sarif",
+        default=None,
+        metavar="OUT.sarif",
+        help="Export SARIF 2.1.0 report for GitHub Code Scanning",
+    )
+    parser.add_argument(
+        "--strict-source",
+        action="store_true",
+        help="Exit with code 2 if any SUPOSICION_SIN_FUENTE is detected",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     args = parser.parse_args(raw_argv)
@@ -202,15 +232,21 @@ def main(argv: list[str] | None = None) -> int:
 
     assert text is not None
     report = audit_text(text, rules=rules)
+    assert_report_invariants(report)
 
     if args.report:
         _write_report(args.report, format_markdown_report_single(report, file_label=file_label))
+    if args.sarif:
+        sarif_payload = format_sarif_report(report, file_label=file_label, tool_version=__version__)
+        _write_report(args.sarif, json.dumps(sarif_payload, ensure_ascii=False, indent=2) + "\n")
 
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(_format_human(report))
 
+    if args.strict_source and report.counts["SUPOSICION_SIN_FUENTE"] > 0:
+        return 2
     if args.fail_above is not None and report.risk_score > args.fail_above:
         return 2
     return 0
