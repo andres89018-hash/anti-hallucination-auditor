@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "anti-hallucination-auditor"
-version = "0.1.0"
+version = "2.0.0"
 description = "CLI & agentic auditor to flag unsourced claims and hallucinations in AI-generated text."
 readme = "README.md"
 license = { text = "Apache-2.0" }

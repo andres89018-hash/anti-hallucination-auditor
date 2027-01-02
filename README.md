@@ -30,6 +30,16 @@ cat draft.md | ahaudit --stdin --json
 
 # 6. Generate a ready-to-paste LLM verification prompt
 ahaudit draft.md --prompt-only
+
+# 7. Verify metrics & citations against a reference corpus (v2.0.0)
+ahaudit draft.md --sources ./evidence --sources metrics.json --json
+
+# 8. Wrap high/critical unverified claims in [NEEDS_VERIFICATION: ...]
+ahaudit draft.md --redact-out draft-redacted.md
+
+# 9. Record and apply a baseline to suppress known findings
+ahaudit draft.md --write-baseline baseline.json
+ahaudit draft.md --baseline baseline.json --fail-above 0
 ```
 
 ## Custom Rules (`--rules rules.json`)

@@ -8,8 +8,28 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Iterable, Literal
 
-ClaimCategory = Literal["HECHO_CON_FUENTE", "INFERENCIA", "SUPOSICION_SIN_FUENTE"]
+ClaimCategory = Literal["HECHO_CON_FUENTE", "INFERENCIA", "SUPOSICION_SIN_FUENTE", "PHANTOM_CITATION"]
 RiskLevel = Literal["LOW", "MEDIUM", "HIGH", "CRITICAL"]
+SeverityLevel = Literal["low", "medium", "high", "critical"]
+
+_SOURCE_EXTENSIONS: set[str] = {".md", ".txt", ".json"}
+_URL_RE = re.compile(r"https?://[^\s)\]>\"']+", re.IGNORECASE)
+_FILE_REF_RE = re.compile(
+    r"(?:(?<=^)|(?<=[\s(\['\"`]))"
+    r"(?:(?:src|app|lib|api|docs|tests|output|data|reports)/[A-Za-z0-9_./-]+"
+    r"|[A-Za-z0-9_.-]+\.(?:md|txt|json|csv|ya?ml|py|pdf|log))\b",
+    re.IGNORECASE,
+)
+_NUMERIC_TOKEN_RE = re.compile(
+    r"(?:"
+    r"\b\d+(?:[.,]\d+)?%"
+    r"|[$€]\s?\d+(?:[.,]\d+)*(?:\s*[kmbKMB])?"
+    r"|\b\d{1,3}(?:[.,]\d{3})+\b"
+    r"|\b\d+(?:[.,]\d+)?\s*(?:x|ms|s|kb|mb|gb|tb|millones|miles|users|usuarios|clientes|registros|rows|records|filas|casos|items|archivos|files|commits|equipos|teams|personas|empresas|días|dias|days|horas|hours|meses|months|años|years)\b"
+    r")",
+    re.IGNORECASE,
+)
+_PLAIN_NUMBER_RE = re.compile(r"\b\d+(?:[.,]\d+)*\b")
 
 _SKIP_DIRS: set[str] = {".git", "__pycache__", "node_modules", ".venv", "venv", ".pytest_cache"}
 
@@ -191,12 +211,124 @@ def load_rules(path: str | Path) -> RuleSet:
 
 
 @dataclass(frozen=True)
+class SourceCorpus:
+    """Extracted verifiable facts (numbers, URLs, file identifiers) from reference sources."""
+
+    numbers: frozenset[str]
+    urls: frozenset[str]
+    identifiers: frozenset[str]
+    files_loaded: int = 0
+
+
+def _normalize_number_variants(token: str) -> set[str]:
+    cleaned = re.sub(r"\s+", " ", token.strip().lower())
+    variants = {cleaned}
+    compact = re.sub(r"[\s,$€]", "", cleaned)
+    if compact:
+        variants.add(compact)
+    core = re.sub(r"[^0-9.]", "", cleaned.replace(",", ""))
+    if core:
+        variants.add(core)
+    return variants
+
+
+def _normalize_url(url: str) -> str:
+    return url.strip().rstrip(".,;:!?)'\"").lower()
+
+
+def _normalize_identifier(ref: str) -> str:
+    return ref.strip().strip("`'\"").replace("\\", "/").lstrip("./").lower()
+
+
+def load_sources(paths: Iterable[str | Path]) -> SourceCorpus:
+    """Load reference corpus from one or more files or directories (.md, .txt, .json)."""
+    numbers: set[str] = set()
+    urls: set[str] = set()
+    identifiers: set[str] = set()
+    files_loaded = 0
+
+    source_files: list[tuple[Path, Path | None]] = []
+    for raw_path in paths:
+        p = Path(raw_path)
+        if not p.exists():
+            raise FileNotFoundError(f"source path not found: {raw_path}")
+        if p.is_file():
+            source_files.append((p, None))
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if any(part in _SKIP_DIRS for part in child.relative_to(p).parts):
+                    continue
+                if child.is_file() and child.suffix.lower() in _SOURCE_EXTENSIONS:
+                    source_files.append((child, p))
+
+    for fpath, root in source_files:
+        text = fpath.read_text(encoding="utf-8", errors="replace")
+        files_loaded += 1
+        identifiers.add(_normalize_identifier(fpath.name))
+        identifiers.add(_normalize_identifier(fpath.as_posix()))
+        if root is not None:
+            identifiers.add(_normalize_identifier(fpath.relative_to(root).as_posix()))
+
+        for m in _NUMERIC_TOKEN_RE.findall(text):
+            numbers.update(_normalize_number_variants(m))
+        for m in _PLAIN_NUMBER_RE.findall(text):
+            numbers.update(_normalize_number_variants(m))
+        for u in _URL_RE.findall(text):
+            urls.add(_normalize_url(u))
+        for ref in _FILE_REF_RE.findall(text):
+            norm_ref = _normalize_identifier(ref)
+            identifiers.add(norm_ref)
+            identifiers.add(Path(norm_ref).name)
+
+    return SourceCorpus(
+        numbers=frozenset(numbers),
+        urls=frozenset(urls),
+        identifiers=frozenset(identifiers),
+        files_loaded=files_loaded,
+    )
+
+
+def _is_metric_grounded(statement: str, sources: SourceCorpus) -> bool:
+    matches = _NUMERIC_TOKEN_RE.findall(statement)
+    if not matches:
+        return False
+    for tok in matches:
+        variants = _normalize_number_variants(tok)
+        if not (variants & sources.numbers):
+            return False
+    return True
+
+
+def _find_phantom_citations(statement: str, sources: SourceCorpus) -> tuple[list[str], SeverityLevel]:
+    missing_urls: list[str] = []
+    for raw_url in _URL_RE.findall(statement):
+        norm = _normalize_url(raw_url)
+        if norm not in sources.urls:
+            missing_urls.append(raw_url.rstrip(".,;:!?)'\""))
+
+    missing_refs: list[str] = []
+    for raw_ref in _FILE_REF_RE.findall(statement):
+        norm = _normalize_identifier(raw_ref)
+        base = Path(norm).name
+        if norm not in sources.identifiers and base not in sources.identifiers:
+            missing_refs.append(raw_ref)
+
+    if missing_urls:
+        return missing_urls + missing_refs, "critical"
+    if missing_refs:
+        return missing_refs, "high"
+    return [], "low"
+
+
+@dataclass(frozen=True)
 class ClaimFinding:
     line: int
     category: ClaimCategory
     signals: list[str]
     text: str
     suggested_placeholder: str | None = None
+    severity: SeverityLevel = "medium"
+    rule_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -207,6 +339,7 @@ class AuditReport:
     counts: dict[ClaimCategory, int]
     visible_placeholders: int
     findings: list[ClaimFinding]
+    grounded_claims_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -215,6 +348,7 @@ class AuditReport:
             "total_claims": self.total_claims,
             "counts": dict(self.counts),
             "visible_placeholders": self.visible_placeholders,
+            "grounded_claims_count": self.grounded_claims_count,
             "findings": [asdict(f) for f in self.findings],
         }
 
@@ -242,6 +376,7 @@ class DirectoryAuditReport:
     total_claims: int
     counts: dict[ClaimCategory, int]
     files: list[FileAuditEntry]
+    grounded_claims_count: int = 0
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -254,6 +389,7 @@ class DirectoryAuditReport:
             "risk_level": self.risk_level,
             "total_claims": self.total_claims,
             "counts": dict(self.counts),
+            "grounded_claims_count": self.grounded_claims_count,
             "files": [f.to_dict() for f in self.files],
         }
 
@@ -306,49 +442,49 @@ def _risk_level(score: int) -> RiskLevel:
     return "LOW"
 
 
-def audit_text(text: str, rules: RuleSet | None = None) -> AuditReport:
-    """Audit text offline using deterministic claim & source heuristics."""
-    active_rules = rules if rules is not None else default_rules()
-    visible_placeholders = len(_PLACEHOLDER_RE.findall(text))
-    findings: list[ClaimFinding] = []
+def _finding_severity(category: ClaimCategory, signals: list[str], rules: RuleSet) -> SeverityLevel:
+    if category == "PHANTOM_CITATION":
+        return "critical"
+    if category == "HECHO_CON_FUENTE":
+        return "low"
+    if category == "INFERENCIA":
+        return "medium"
+    weight = sum(rules.signal_weights.get(sig, 10) for sig in signals)
+    if weight >= 30:
+        return "critical"
+    if weight >= 12:
+        return "high"
+    return "medium"
+
+
+def _compute_report_from_findings(
+    findings: list[ClaimFinding],
+    visible_placeholders: int,
+    rules: RuleSet,
+    grounded_claims_count: int = 0,
+) -> AuditReport:
     counts: dict[ClaimCategory, int] = {
         "HECHO_CON_FUENTE": 0,
         "INFERENCIA": 0,
         "SUPOSICION_SIN_FUENTE": 0,
+        "PHANTOM_CITATION": 0,
     }
-
     unsourced_weight = 0
-    for line_no, stmt in _extract_statements(text):
-        stmt_without_placeholder = _PLACEHOLDER_RE.sub("", stmt).strip()
-        if not stmt_without_placeholder:
-            continue
-        signals = _detect_signals(stmt_without_placeholder, active_rules)
-        if not signals:
-            continue
-        category = _classify_statement(stmt_without_placeholder, active_rules)
-        counts[category] += 1
-        placeholder: str | None = None
-        if category == "SUPOSICION_SIN_FUENTE":
-            unsourced_weight += sum(active_rules.signal_weights.get(sig, 10) for sig in signals)
-            placeholder = f"[DATO PENDIENTE: verificar {', '.join(signals)} contra fuente primaria]"
-        elif category == "INFERENCIA":
+    for f in findings:
+        counts[f.category] += 1
+        if f.category == "PHANTOM_CITATION":
+            unsourced_weight += 30
+        elif f.category == "SUPOSICION_SIN_FUENTE":
+            unsourced_weight += sum(rules.signal_weights.get(sig, 10) for sig in f.signals)
+        elif f.category == "INFERENCIA":
             unsourced_weight += 4
-
-        findings.append(
-            ClaimFinding(
-                line=line_no,
-                category=category,
-                signals=signals,
-                text=stmt,
-                suggested_placeholder=placeholder,
-            )
-        )
 
     total_claims = len(findings)
     if total_claims == 0:
         score = 0
     else:
-        unsourced_ratio = counts["SUPOSICION_SIN_FUENTE"] / total_claims
+        unsourced_like = counts["SUPOSICION_SIN_FUENTE"] + counts["PHANTOM_CITATION"]
+        unsourced_ratio = unsourced_like / total_claims
         raw_score = unsourced_weight + round(unsourced_ratio * 25) - min(10, visible_placeholders * 3)
         score = max(0, min(100, raw_score))
 
@@ -359,6 +495,215 @@ def audit_text(text: str, rules: RuleSet | None = None) -> AuditReport:
         counts=counts,
         visible_placeholders=visible_placeholders,
         findings=findings,
+        grounded_claims_count=grounded_claims_count,
+    )
+
+
+def audit_text(
+    text: str,
+    rules: RuleSet | None = None,
+    sources: SourceCorpus | None = None,
+) -> AuditReport:
+    """Audit text offline using deterministic claim & source heuristics."""
+    active_rules = rules if rules is not None else default_rules()
+    visible_placeholders = len(_PLACEHOLDER_RE.findall(text))
+    findings: list[ClaimFinding] = []
+    grounded_claims_count = 0
+
+    for line_no, stmt in _extract_statements(text):
+        stmt_without_placeholder = _PLACEHOLDER_RE.sub("", stmt).strip()
+        if not stmt_without_placeholder:
+            continue
+
+        if sources is not None:
+            missing_refs, phantom_severity = _find_phantom_citations(stmt_without_placeholder, sources)
+            if missing_refs:
+                findings.append(
+                    ClaimFinding(
+                        line=line_no,
+                        category="PHANTOM_CITATION",
+                        signals=["phantom_citation"],
+                        text=stmt,
+                        suggested_placeholder=(
+                            f"[DATO PENDIENTE: verificar cita ausente en corpus ({', '.join(missing_refs)})]"
+                        ),
+                        severity=phantom_severity,
+                        rule_id="PHANTOM_CITATION",
+                    )
+                )
+
+        signals = _detect_signals(stmt_without_placeholder, active_rules)
+        if not signals:
+            continue
+
+        if sources is not None and "numeric_metric" in signals:
+            if _is_metric_grounded(stmt_without_placeholder, sources):
+                grounded_claims_count += 1
+                signals = [s for s in signals if s != "numeric_metric"]
+                if not signals:
+                    continue
+
+        category = _classify_statement(stmt_without_placeholder, active_rules)
+        placeholder: str | None = None
+        if category == "SUPOSICION_SIN_FUENTE":
+            placeholder = f"[DATO PENDIENTE: verificar {', '.join(signals)} contra fuente primaria]"
+
+        findings.append(
+            ClaimFinding(
+                line=line_no,
+                category=category,
+                signals=signals,
+                text=stmt,
+                suggested_placeholder=placeholder,
+                severity=_finding_severity(category, signals, active_rules),
+                rule_id=category,
+            )
+        )
+
+    return _compute_report_from_findings(
+        findings=findings,
+        visible_placeholders=visible_placeholders,
+        rules=active_rules,
+        grounded_claims_count=grounded_claims_count,
+    )
+
+
+def redact_unverified(text: str, result: AuditReport) -> str:
+    """Wrap fragments with high/critical findings in [NEEDS_VERIFICATION: ...]."""
+    by_line: dict[int, list[str]] = {}
+    for f in result.findings:
+        if f.severity in {"high", "critical"}:
+            by_line.setdefault(f.line, []).append(f.text)
+    if not by_line:
+        return text
+
+    out_lines: list[str] = []
+    for line_no, raw_line in enumerate(text.splitlines(keepends=True), start=1):
+        targets = by_line.get(line_no)
+        if not targets:
+            out_lines.append(raw_line)
+            continue
+        updated = raw_line
+        seen: set[str] = set()
+        for frag in targets:
+            if not frag or frag in seen:
+                continue
+            seen.add(frag)
+            wrapped = f"[NEEDS_VERIFICATION: {frag}]"
+            if wrapped not in updated and frag in updated:
+                updated = updated.replace(frag, wrapped, 1)
+        out_lines.append(updated)
+    return "".join(out_lines)
+
+
+def write_baseline(report: AuditReport | DirectoryAuditReport, path: str | Path) -> None:
+    """Persist current findings as a baseline JSON keyed by (rule_id, matched_text)."""
+    pairs: set[tuple[str, str]] = set()
+    if isinstance(report, AuditReport):
+        for f in report.findings:
+            pairs.add((f.rule_id or f.category, f.text))
+    else:
+        for entry in report.files:
+            for f in entry.report.findings:
+                pairs.add((f.rule_id or f.category, f.text))
+
+    payload = {
+        "version": "2.0.0",
+        "entries": [
+            {"rule_id": rule_id, "matched_text": matched_text}
+            for rule_id, matched_text in sorted(pairs)
+        ],
+    }
+    out = Path(path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+
+def load_baseline(path: str | Path) -> set[tuple[str, str]]:
+    """Load baseline JSON into a set of (rule_id, matched_text) tuples."""
+    p = Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"baseline file not found: {path}")
+    try:
+        raw = json.loads(p.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid JSON in baseline file {path}: {exc}") from exc
+    if not isinstance(raw, dict) or not isinstance(raw.get("entries"), list):
+        raise ValueError("baseline JSON must be an object with an 'entries' list")
+
+    result: set[tuple[str, str]] = set()
+    for item in raw["entries"]:
+        if (
+            not isinstance(item, dict)
+            or not isinstance(item.get("rule_id"), str)
+            or not isinstance(item.get("matched_text"), str)
+        ):
+            raise ValueError("each baseline entry must have string 'rule_id' and 'matched_text'")
+        result.add((item["rule_id"], item["matched_text"]))
+    return result
+
+
+def apply_baseline(
+    report: AuditReport,
+    baseline: set[tuple[str, str]],
+    rules: RuleSet | None = None,
+) -> AuditReport:
+    """Filter out findings present in baseline by (rule_id, matched_text)."""
+    active_rules = rules if rules is not None else default_rules()
+    filtered = [
+        f for f in report.findings if (f.rule_id or f.category, f.text) not in baseline
+    ]
+    return _compute_report_from_findings(
+        findings=filtered,
+        visible_placeholders=report.visible_placeholders,
+        rules=active_rules,
+        grounded_claims_count=report.grounded_claims_count,
+    )
+
+
+def apply_baseline_directory(
+    report: DirectoryAuditReport,
+    baseline: set[tuple[str, str]],
+    rules: RuleSet | None = None,
+) -> DirectoryAuditReport:
+    """Filter directory report findings against baseline."""
+    active_rules = rules if rules is not None else default_rules()
+    entries: list[FileAuditEntry] = []
+    total_counts: dict[ClaimCategory, int] = {
+        "HECHO_CON_FUENTE": 0,
+        "INFERENCIA": 0,
+        "SUPOSICION_SIN_FUENTE": 0,
+        "PHANTOM_CITATION": 0,
+    }
+    total_claims = 0
+    grounded_total = 0
+    scores: list[int] = []
+
+    for entry in report.files:
+        filtered_rep = apply_baseline(entry.report, baseline, rules=active_rules)
+        entries.append(FileAuditEntry(file=entry.file, report=filtered_rep))
+        scores.append(filtered_rep.risk_score)
+        total_claims += filtered_rep.total_claims
+        grounded_total += filtered_rep.grounded_claims_count
+        for cat in total_counts:
+            total_counts[cat] += filtered_rep.counts[cat]
+
+    max_score = max(scores) if scores else 0
+    avg_score = round(sum(scores) / len(scores)) if scores else 0
+    files_with_findings = sum(1 for e in entries if e.report.total_claims > 0)
+
+    return DirectoryAuditReport(
+        directory=report.directory,
+        extensions=list(report.extensions),
+        files_scanned=len(entries),
+        files_with_findings=files_with_findings,
+        max_risk_score=max_score,
+        avg_risk_score=avg_score,
+        risk_level=_risk_level(max_score),
+        total_claims=total_claims,
+        counts=total_counts,
+        files=entries,
+        grounded_claims_count=grounded_total,
     )
 
 
@@ -379,6 +724,7 @@ def audit_directory(
     directory: str | Path,
     extensions: Iterable[str] = (".md", ".txt"),
     rules: RuleSet | None = None,
+    sources: SourceCorpus | None = None,
 ) -> DirectoryAuditReport:
     """Recursively audit all matching files in a directory."""
     root = Path(directory)
@@ -402,17 +748,20 @@ def audit_directory(
         "HECHO_CON_FUENTE": 0,
         "INFERENCIA": 0,
         "SUPOSICION_SIN_FUENTE": 0,
+        "PHANTOM_CITATION": 0,
     }
     total_claims = 0
+    grounded_total = 0
     scores: list[int] = []
 
     for fpath in matched_files:
         text = fpath.read_text(encoding="utf-8", errors="replace")
-        rep = audit_text(text, rules=active_rules)
+        rep = audit_text(text, rules=active_rules, sources=sources)
         rel = fpath.relative_to(root).as_posix()
         entries.append(FileAuditEntry(file=rel, report=rep))
         scores.append(rep.risk_score)
         total_claims += rep.total_claims
+        grounded_total += rep.grounded_claims_count
         for cat in total_counts:
             total_counts[cat] += rep.counts[cat]
 
@@ -431,6 +780,7 @@ def audit_directory(
         total_claims=total_claims,
         counts=total_counts,
         files=entries,
+        grounded_claims_count=grounded_total,
     )
 
 
@@ -516,6 +866,7 @@ def assert_report_invariants(report: AuditReport | DirectoryAuditReport) -> None
 
 
 _SARIF_LEVEL_MAP: dict[ClaimCategory, str] = {
+    "PHANTOM_CITATION": "error",
     "SUPOSICION_SIN_FUENTE": "error",
     "INFERENCIA": "warning",
     "HECHO_CON_FUENTE": "note",
@@ -569,6 +920,10 @@ def format_sarif_report(
                         "version": tool_version,
                         "informationUri": "https://github.com/andres89018-hash/anti-hallucination-auditor",
                         "rules": [
+                            {
+                                "id": "PHANTOM_CITATION",
+                                "shortDescription": {"text": "Cited URL or file reference absent from source corpus"},
+                            },
                             {
                                 "id": "SUPOSICION_SIN_FUENTE",
                                 "shortDescription": {"text": "Verifiable claim without primary source evidence"},

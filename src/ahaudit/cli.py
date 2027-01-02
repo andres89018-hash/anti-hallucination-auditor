@@ -12,13 +12,19 @@ from .auditor import (
     AuditReport,
     DirectoryAuditReport,
     RuleSet,
+    apply_baseline,
+    apply_baseline_directory,
     assert_report_invariants,
     audit_directory,
     audit_text,
     format_markdown_report_directory,
     format_markdown_report_single,
     format_sarif_report,
+    load_baseline,
     load_rules,
+    load_sources,
+    redact_unverified,
+    write_baseline,
 )
 from .prompt import build_audit_prompt
 
@@ -123,12 +129,37 @@ def _run_scan_dir(argv: list[str]) -> int:
         action="store_true",
         help="Exit with code 2 if any SUPOSICION_SIN_FUENTE is detected",
     )
+    parser.add_argument(
+        "--sources",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Reference file or directory (.md/.txt/.json) to verify claims against (repeatable)",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        metavar="BASELINE.json",
+        help="Filter out findings already recorded in BASELINE.json",
+    )
+    parser.add_argument(
+        "--write-baseline",
+        default=None,
+        metavar="BASELINE.json",
+        help="Write current findings to BASELINE.json for future filtering",
+    )
     args = parser.parse_args(argv)
 
     try:
         rules = _load_optional_rules(args.rules)
+        sources = load_sources(args.sources) if args.sources else None
+        baseline = load_baseline(args.baseline) if args.baseline else None
         exts = [e.strip() for e in args.ext.split(",") if e.strip()]
-        report = audit_directory(args.directory, extensions=exts, rules=rules)
+        report = audit_directory(args.directory, extensions=exts, rules=rules, sources=sources)
+        if args.write_baseline:
+            write_baseline(report, args.write_baseline)
+        if baseline is not None:
+            report = apply_baseline_directory(report, baseline, rules=rules)
         assert_report_invariants(report)
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
@@ -145,7 +176,9 @@ def _run_scan_dir(argv: list[str]) -> int:
     else:
         print(_format_human_directory(report))
 
-    if args.strict_source and report.counts["SUPOSICION_SIN_FUENTE"] > 0:
+    if args.strict_source and (
+        report.counts["SUPOSICION_SIN_FUENTE"] > 0 or report.counts.get("PHANTOM_CITATION", 0) > 0
+    ):
         return 2
     if args.fail_above is not None and report.max_risk_score > args.fail_above:
         return 2
@@ -199,6 +232,31 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit with code 2 if any SUPOSICION_SIN_FUENTE is detected",
     )
+    parser.add_argument(
+        "--sources",
+        action="append",
+        default=None,
+        metavar="PATH",
+        help="Reference file or directory (.md/.txt/.json) to verify claims against (repeatable)",
+    )
+    parser.add_argument(
+        "--redact-out",
+        default=None,
+        metavar="OUT.md",
+        help="Write text with high/critical findings wrapped in [NEEDS_VERIFICATION: ...]",
+    )
+    parser.add_argument(
+        "--baseline",
+        default=None,
+        metavar="BASELINE.json",
+        help="Filter out findings already recorded in BASELINE.json",
+    )
+    parser.add_argument(
+        "--write-baseline",
+        default=None,
+        metavar="BASELINE.json",
+        help="Write current findings to BASELINE.json for future filtering",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     args = parser.parse_args(raw_argv)
@@ -226,12 +284,18 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         rules = _load_optional_rules(args.rules)
+        sources = load_sources(args.sources) if args.sources else None
+        baseline = load_baseline(args.baseline) if args.baseline else None
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
     assert text is not None
-    report = audit_text(text, rules=rules)
+    report = audit_text(text, rules=rules, sources=sources)
+    if args.write_baseline:
+        write_baseline(report, args.write_baseline)
+    if baseline is not None:
+        report = apply_baseline(report, baseline, rules=rules)
     assert_report_invariants(report)
 
     if args.report:
@@ -239,13 +303,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.sarif:
         sarif_payload = format_sarif_report(report, file_label=file_label, tool_version=__version__)
         _write_report(args.sarif, json.dumps(sarif_payload, ensure_ascii=False, indent=2) + "\n")
+    if args.redact_out:
+        _write_report(args.redact_out, redact_unverified(text, report))
 
     if args.json:
         print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
     else:
         print(_format_human(report))
 
-    if args.strict_source and report.counts["SUPOSICION_SIN_FUENTE"] > 0:
+    if args.strict_source and (
+        report.counts["SUPOSICION_SIN_FUENTE"] > 0 or report.counts.get("PHANTOM_CITATION", 0) > 0
+    ):
         return 2
     if args.fail_above is not None and report.risk_score > args.fail_above:
         return 2

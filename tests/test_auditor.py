@@ -2,13 +2,28 @@ from __future__ import annotations
 
 import io
 import json
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from ahaudit.auditor import assert_report_invariants, audit_directory, audit_text, format_sarif_report, load_rules
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from ahaudit import __version__
+from ahaudit.auditor import (
+    apply_baseline,
+    assert_report_invariants,
+    audit_directory,
+    audit_text,
+    format_sarif_report,
+    load_baseline,
+    load_rules,
+    load_sources,
+    redact_unverified,
+    write_baseline,
+)
 from ahaudit.cli import main
 from ahaudit.prompt import build_audit_prompt
 
@@ -248,6 +263,165 @@ class CliTests(unittest.TestCase):
         sarif = format_sarif_report(rep, file_label="demo.md")
         self.assertEqual(sarif["version"], "2.1.0")
         self.assertEqual(len(sarif["runs"][0]["results"]), 2)
+
+    def test_sources_grounds_matching_metrics_and_counts_grounded(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_json = Path(tmpdir) / "metrics.json"
+            src_json.write_text(
+                json.dumps({"savings": "$50,000", "adoption": "87%", "latency": "12ms"}),
+                encoding="utf-8",
+            )
+            corpus = load_sources([src_json])
+            text = (
+                "El equipo ahorra $50,000 con 87% de adopción.\n"
+                "La latencia bajó a 99ms en pruebas.\n"
+            )
+            rep = audit_text(text, sources=corpus)
+            assert_report_invariants(rep)
+            self.assertEqual(rep.grounded_claims_count, 1)
+            self.assertEqual(rep.total_claims, 1)
+            self.assertEqual(rep.findings[0].line, 2)
+            self.assertIn("numeric_metric", rep.findings[0].signals)
+
+    def test_sources_flags_phantom_url_and_file_citations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_md = Path(tmpdir) / "evidence.md"
+            src_md.write_text(
+                "Fuente oficial: https://docs.example.org/valid\nArchivo revisado: src/real_module.py\n",
+                encoding="utf-8",
+            )
+            corpus = load_sources([src_md])
+            text = (
+                "Ver detalles en https://docs.example.org/valid y src/real_module.py.\n"
+                "Según https://fake.example.org/ghost el sistema mejora.\n"
+                "Revisar docs/inexistente.md para más datos.\n"
+            )
+            rep = audit_text(text, sources=corpus)
+            assert_report_invariants(rep)
+            phantoms = [f for f in rep.findings if f.category == "PHANTOM_CITATION"]
+            self.assertEqual(len(phantoms), 2)
+            self.assertEqual(phantoms[0].line, 2)
+            self.assertEqual(phantoms[0].severity, "critical")
+            self.assertEqual(phantoms[1].line, 3)
+            self.assertEqual(phantoms[1].severity, "high")
+
+    def test_sources_directory_and_repeatable_cli_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_dir = Path(tmpdir) / "corpus"
+            src_dir.mkdir()
+            (src_dir / "notes.txt").write_text("Throughput medido: 420ms y 75%.\n", encoding="utf-8")
+            extra_json = Path(tmpdir) / "extra.json"
+            extra_json.write_text(json.dumps({"url": "https://valid.example.com/ok"}), encoding="utf-8")
+            draft = Path(tmpdir) / "draft.md"
+            draft.write_text(
+                "El throughput fue 420ms con 75% de éxito.\n"
+                "Referencia: https://phantom.example.com/404\n",
+                encoding="utf-8",
+            )
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([str(draft), "--sources", str(src_dir), "--sources", str(extra_json), "--json"])
+            self.assertEqual(rc, 0)
+            payload = json.loads(buf.getvalue())
+            self.assertEqual(payload["grounded_claims_count"], 1)
+            self.assertEqual(payload["counts"]["PHANTOM_CITATION"], 1)
+
+    def test_redact_unverified_wraps_high_and_critical_only(self) -> None:
+        text = (
+            "En 2026 se publicó el borrador.\n"
+            "Según un estudio de Gartner el 87% ahorra $50,000.\n"
+            "El archivo tiene 67 registros (fuente: logs.csv).\n"
+        )
+        rep = audit_text(text)
+        redacted = redact_unverified(text, rep)
+        self.assertIn("[NEEDS_VERIFICATION: Según un estudio de Gartner el 87% ahorra $50,000.]", redacted)
+        self.assertNotIn("[NEEDS_VERIFICATION: En 2026", redacted)
+        self.assertNotIn("[NEEDS_VERIFICATION: El archivo tiene 67 registros", redacted)
+
+    def test_cli_redact_out_writes_redacted_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft = Path(tmpdir) / "draft.md"
+            draft.write_text("La API siempre responde en 12ms.\n", encoding="utf-8")
+            out_redacted = Path(tmpdir) / "redacted.md"
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = main([str(draft), "--redact-out", str(out_redacted)])
+            self.assertEqual(rc, 0)
+            content = out_redacted.read_text(encoding="utf-8")
+            self.assertIn("[NEEDS_VERIFICATION: La API siempre responde en 12ms.]", content)
+
+    def test_baseline_write_and_filter_single_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft = Path(tmpdir) / "draft.md"
+            draft.write_text("El 90% de los usuarios prefiere esta función.\n", encoding="utf-8")
+            baseline_path = Path(tmpdir) / "baseline.json"
+
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = main([str(draft), "--write-baseline", str(baseline_path)])
+            self.assertEqual(rc1, 0)
+            self.assertTrue(baseline_path.is_file())
+
+            # Same file with baseline -> 0 findings, passes --fail-above 0
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = main([str(draft), "--baseline", str(baseline_path), "--json", "--fail-above", "0"])
+            self.assertEqual(rc2, 0)
+            self.assertEqual(json.loads(buf2.getvalue())["total_claims"], 0)
+
+            # Adding a new claim triggers exit code 2
+            draft.write_text(
+                "El 90% de los usuarios prefiere esta función.\n"
+                "Según Gartner ahorra $50,000.\n",
+                encoding="utf-8",
+            )
+            buf3 = io.StringIO()
+            with redirect_stdout(buf3):
+                rc3 = main([str(draft), "--baseline", str(baseline_path), "--fail-above", "0"])
+            self.assertEqual(rc3, 2)
+
+    def test_cli_scan_dir_with_sources_and_baseline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            docs = Path(tmpdir) / "docs"
+            docs.mkdir()
+            (docs / "a.md").write_text("El ahorro fue $1,200 y la tasa 33%.\n", encoding="utf-8")
+            (docs / "b.md").write_text("Siempre garantiza cero errores.\n", encoding="utf-8")
+            src = Path(tmpdir) / "source.txt"
+            src.write_text("Ahorro verificado: $1,200 (33%).\n", encoding="utf-8")
+            baseline_path = Path(tmpdir) / "dir-baseline.json"
+
+            buf1 = io.StringIO()
+            with redirect_stdout(buf1):
+                rc1 = main(["scan-dir", str(docs), "--sources", str(src), "--write-baseline", str(baseline_path), "--json"])
+            self.assertEqual(rc1, 0)
+            p1 = json.loads(buf1.getvalue())
+            self.assertEqual(p1["grounded_claims_count"], 1)
+            self.assertEqual(p1["total_claims"], 1)
+
+            buf2 = io.StringIO()
+            with redirect_stdout(buf2):
+                rc2 = main(["scan-dir", str(docs), "--sources", str(src), "--baseline", str(baseline_path), "--fail-above", "0"])
+            self.assertEqual(rc2, 0)
+
+    def test_cli_missing_sources_and_invalid_baseline_return_1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            draft = Path(tmpdir) / "a.md"
+            draft.write_text("Hola.\n", encoding="utf-8")
+            bad_baseline = Path(tmpdir) / "bad.json"
+            bad_baseline.write_text("{not-json", encoding="utf-8")
+
+            err1 = io.StringIO()
+            with redirect_stderr(err1):
+                rc1 = main([str(draft), "--sources", "ruta-no-existe-xyz"])
+            self.assertEqual(rc1, 1)
+
+            err2 = io.StringIO()
+            with redirect_stderr(err2):
+                rc2 = main([str(draft), "--baseline", str(bad_baseline)])
+            self.assertEqual(rc2, 1)
+
+    def test_version_is_2_0_0(self) -> None:
+        self.assertEqual(__version__, "2.0.0")
 
 
 if __name__ == "__main__":
