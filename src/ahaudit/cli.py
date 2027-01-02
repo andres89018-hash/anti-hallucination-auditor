@@ -27,6 +27,12 @@ from .auditor import (
     write_baseline,
 )
 from .prompt import build_audit_prompt
+from .rag_trace import (
+    audit_trace_file,
+    format_human_trace,
+    format_markdown_trace_report,
+    verify_local_markdown_links,
+)
 
 
 def _format_human(report: AuditReport) -> str:
@@ -85,6 +91,68 @@ def _load_optional_rules(rules_path: str | None) -> RuleSet | None:
     if not rules_path:
         return None
     return load_rules(rules_path)
+
+
+def _run_trace_jsonl(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ahaudit trace-jsonl",
+        description="Evaluate RAG/agent JSONL traces (grounding coverage, drift, phantom citations).",
+    )
+    parser.add_argument("traces", help="Path to traces .jsonl")
+    parser.add_argument("--json", action="store_true", help="Output structured JSON")
+    parser.add_argument("--report", default=None, metavar="OUT.md", help="Export Markdown report")
+    parser.add_argument(
+        "--min-grounding",
+        type=float,
+        default=None,
+        metavar="PCT",
+        help="Exit 2 if mean_grounding_coverage < PCT (0-100)",
+    )
+    parser.add_argument(
+        "--fail-above",
+        type=int,
+        default=None,
+        metavar="SCORE",
+        help="Exit 2 if max_risk_score exceeds SCORE (0-100)",
+    )
+    args = parser.parse_args(argv)
+    try:
+        summary = audit_trace_file(args.traces)
+    except (OSError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    if args.report:
+        _write_report(args.report, format_markdown_trace_report(summary))
+    print(summary.to_json() if args.json else format_human_trace(summary))
+    if args.min_grounding is not None and summary.mean_grounding_coverage < args.min_grounding:
+        return 2
+    if args.fail_above is not None and summary.max_risk_score > args.fail_above:
+        return 2
+    return 0
+
+
+def _links_for_dir(directory: str, exts: list[str]) -> list[dict]:
+    out: list[dict] = []
+    root = Path(directory)
+    want = {e.lower() if e.startswith(".") else "." + e.lower() for e in exts}
+    for p in sorted(root.rglob("*")):
+        if p.is_file() and p.suffix.lower() in want:
+            for b in verify_local_markdown_links(p.read_text(encoding="utf-8"), p.parent):
+                out.append({"file": str(p.relative_to(root)), **b})
+    return out
+
+
+def _print_dead_links(dead: list[dict]) -> None:
+    print(f"DEAD_LOCAL_REFERENCE: {len(dead)}")
+    for d in dead:
+        print(f"  {d.get('file', '')}:{d['line']} -> {d['target']}")
+
+
+def _emit_json(report, dead: list[dict] | None) -> None:
+    data = report.to_dict()
+    if dead is not None:
+        data["dead_local_references"] = dead
+    print(json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def _run_scan_dir(argv: list[str]) -> int:
@@ -148,6 +216,11 @@ def _run_scan_dir(argv: list[str]) -> int:
         metavar="BASELINE.json",
         help="Write current findings to BASELINE.json for future filtering",
     )
+    parser.add_argument(
+        "--check-links",
+        action="store_true",
+        help="Report broken local markdown links (DEAD_LOCAL_REFERENCE)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -161,6 +234,7 @@ def _run_scan_dir(argv: list[str]) -> int:
         if baseline is not None:
             report = apply_baseline_directory(report, baseline, rules=rules)
         assert_report_invariants(report)
+        dead = _links_for_dir(args.directory, exts) if args.check_links else None
     except (OSError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -172,9 +246,11 @@ def _run_scan_dir(argv: list[str]) -> int:
         _write_report(args.sarif, json.dumps(sarif_payload, ensure_ascii=False, indent=2) + "\n")
 
     if args.json:
-        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        _emit_json(report, dead)
     else:
         print(_format_human_directory(report))
+        if dead is not None:
+            _print_dead_links(dead)
 
     if args.strict_source and (
         report.counts["SUPOSICION_SIN_FUENTE"] > 0 or report.counts.get("PHANTOM_CITATION", 0) > 0
@@ -189,6 +265,8 @@ def main(argv: list[str] | None = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] == "scan-dir":
         return _run_scan_dir(raw_argv[1:])
+    if raw_argv and raw_argv[0] == "trace-jsonl":
+        return _run_trace_jsonl(raw_argv[1:])
 
     parser = argparse.ArgumentParser(
         prog="ahaudit",
@@ -257,6 +335,11 @@ def main(argv: list[str] | None = None) -> int:
         metavar="BASELINE.json",
         help="Write current findings to BASELINE.json for future filtering",
     )
+    parser.add_argument(
+        "--check-links",
+        action="store_true",
+        help="Report broken local markdown links (DEAD_LOCAL_REFERENCE)",
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
 
     args = parser.parse_args(raw_argv)
@@ -306,10 +389,16 @@ def main(argv: list[str] | None = None) -> int:
     if args.redact_out:
         _write_report(args.redact_out, redact_unverified(text, report))
 
+    dead: list[dict] | None = None
+    if args.check_links:
+        base = Path(args.file).parent if args.file else Path.cwd()
+        dead = verify_local_markdown_links(text, base)
     if args.json:
-        print(json.dumps(report.to_dict(), ensure_ascii=False, indent=2))
+        _emit_json(report, dead)
     else:
         print(_format_human(report))
+        if dead is not None:
+            _print_dead_links(dead)
 
     if args.strict_source and (
         report.counts["SUPOSICION_SIN_FUENTE"] > 0 or report.counts.get("PHANTOM_CITATION", 0) > 0

@@ -42,6 +42,15 @@ ahaudit draft.md --write-baseline baseline.json
 ahaudit draft.md --baseline baseline.json --fail-above 0
 ```
 
+## RAG traces & links (v2.2.0)
+
+```bash
+ahaudit trace-jsonl traces.jsonl --min-grounding 80 --fail-above 40 [--json] [--report out.md]
+ahaudit draft.md --check-links   # also on scan-dir; reports DEAD_LOCAL_REFERENCE
+```
+
+Trace lines: `{"id"?, "query"?, "context": str|[str], "answer": str}`. Detects `NUMERICAL_DRIFT` and `PHANTOM_CITATION` and computes `grounding_coverage` (0-100). Exit 2 if mean coverage < `--min-grounding` or max risk > `--fail-above`.
+
 ## Custom Rules (`--rules rules.json`)
 
 ```json

@@ -26,6 +26,7 @@ from ahaudit.auditor import (
 )
 from ahaudit.cli import main
 from ahaudit.prompt import build_audit_prompt
+from ahaudit.rag_trace import audit_traces, format_markdown_trace_report, verify_local_markdown_links
 
 
 class AuditorTests(unittest.TestCase):
@@ -421,7 +422,108 @@ class CliTests(unittest.TestCase):
             self.assertEqual(rc2, 1)
 
     def test_version_is_2_0_0(self) -> None:
-        self.assertEqual(__version__, "2.0.0")
+        self.assertEqual(__version__, "2.2.0")
+
+
+
+class TraceAndLinkTests(unittest.TestCase):
+    def _jsonl(self, d, rows):
+        p = Path(d) / "t.jsonl"
+        p.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+        return str(p)
+
+    def _run(self, argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = main(argv)
+        return code, out.getvalue(), err.getvalue()
+
+    def test_version_220(self):
+        self.assertEqual(__version__, "2.2.0")
+
+    def test_grounded_trace_full_coverage(self):
+        r = audit_traces([(1, {"context": "Revenue grew 12% in 2023.", "answer": "Revenue grew 12% in 2023."})])
+        self.assertEqual(r.traces[0].grounding_coverage, 100.0)
+        self.assertEqual(r.flagged_traces, 0)
+
+    def test_numerical_drift_detected(self):
+        r = audit_traces([(1, {"context": "Revenue grew 12%.", "answer": "Revenue grew 45%."})])
+        cats = [f["category"] for f in r.traces[0].findings]
+        self.assertIn("NUMERICAL_DRIFT", cats)
+        self.assertLess(r.traces[0].grounding_coverage, 100.0)
+
+    def test_context_list_supported(self):
+        r = audit_traces([(1, {"context": ["a 7 b", "c 9 d"], "answer": "Values 7 and 9."})])
+        self.assertEqual(r.traces[0].grounding_coverage, 100.0)
+
+    def test_phantom_citation(self):
+        r = audit_traces([(1, {"context": "text", "answer": "See [3] and (Smith, 2024) and https://x.io/a."})])
+        n = [f for f in r.traces[0].findings if f["category"] == "PHANTOM_CITATION"]
+        self.assertEqual(len(n), 3)
+
+    def test_supported_citation_not_flagged(self):
+        r = audit_traces([(1, {"context": "Source [1] says hi", "answer": "Hi [1]."})])
+        self.assertEqual(r.traces[0].findings, [])
+
+    def test_summary_to_dict_json(self):
+        r = audit_traces([(1, {"answer": "Plain."}), (2, {"context": "x", "answer": "It is 99."})])
+        d = json.loads(r.to_json())
+        self.assertEqual(d["total_traces"], 2)
+        self.assertEqual(d["flagged_traces"], 1)
+        self.assertEqual(r.to_dict()["min_grounding_coverage"], d["min_grounding_coverage"])
+        self.assertIn("| Trace |", format_markdown_trace_report(r))
+
+    def test_cli_trace_jsonl_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._jsonl(d, [{"id": "a", "context": "n 5", "answer": "n 5"}])
+            code, out, _ = self._run(["trace-jsonl", p, "--json"])
+            self.assertEqual(code, 0)
+            self.assertEqual(json.loads(out)["traces"][0]["id"], "a")
+
+    def test_cli_min_grounding_exit_2(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._jsonl(d, [{"context": "n 5", "answer": "n 77"}])
+            code, _, _ = self._run(["trace-jsonl", p, "--min-grounding", "90"])
+            self.assertEqual(code, 2)
+            code, _, _ = self._run(["trace-jsonl", p, "--min-grounding", "0"])
+            self.assertEqual(code, 0)
+
+    def test_cli_trace_fail_above_and_report(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = self._jsonl(d, [{"context": "n 5", "answer": "n 77"}])
+            rep = str(Path(d) / "o" / "r.md")
+            code, _, _ = self._run(["trace-jsonl", p, "--fail-above", "5", "--report", rep])
+            self.assertEqual(code, 2)
+            self.assertTrue(Path(rep).is_file())
+
+    def test_cli_trace_bad_json(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "bad.jsonl"
+            p.write_text("{nope\n", encoding="utf-8")
+            code, _, err = self._run(["trace-jsonl", str(p)])
+            self.assertEqual(code, 1)
+            self.assertIn("error", err)
+
+    def test_verify_links(self):
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "ok.md").write_text("x", encoding="utf-8")
+            md = "[a](./ok.md) [b](./missing.md) [c](https://e.com) [d](#top) [e](mailto:a@b.c) [f](ok.md#s)"
+            res = verify_local_markdown_links(md, Path(d))
+            self.assertEqual([r["target"] for r in res], ["./missing.md"])
+
+    def test_cli_check_links_single_and_scan_dir(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "doc.md"
+            f.write_text("See [x](./gone.md).\n", encoding="utf-8")
+            code, out, _ = self._run([str(f), "--check-links"])
+            self.assertEqual(code, 0)
+            self.assertIn("DEAD_LOCAL_REFERENCE", out)
+            code, out, _ = self._run([str(f), "--check-links", "--json"])
+            self.assertEqual(json.loads(out)["dead_local_references"][0]["target"], "./gone.md")
+            code, out, _ = self._run(["scan-dir", d, "--check-links", "--json"])
+            self.assertEqual(json.loads(out)["dead_local_references"][0]["file"], "doc.md")
+            code, out, _ = self._run([str(f)])
+            self.assertNotIn("DEAD_LOCAL_REFERENCE", out)
 
 
 if __name__ == "__main__":
