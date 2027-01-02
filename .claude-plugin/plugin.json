@@ -1,0 +1,10 @@
+{
+  "name": "anti-hallucination-auditor",
+  "version": "2.2.0",
+  "description": "Deterministic anti-hallucination gate for AI agents (stdlib only, no network).",
+  "author": {"name": "Andrés Valero", "url": "https://soyandresvalero.com"},
+  "license": "Apache-2.0",
+  "repository": "https://github.com/andres89018-hash/anti-hallucination-auditor",
+  "network": {"hosts": []},
+  "skills": "./skills"
+}

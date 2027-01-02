@@ -1,0 +1,11 @@
+---
+description: Run ahaudit before finalizing technical/business documents with metrics or citations
+alwaysApply: false
+globs: ["**/*.md", "**/*.txt"]
+---
+
+Before finalizing any technical or business document containing metrics, figures, or citations:
+
+1. Read `SKILL.md` in the repo root.
+2. Run `python run.py <draft.md> --sources <truth_dir> --check-links --json`.
+3. If exit code is 2, fix or remove flagged claims (or use `--redact-out`), then re-run until it passes.

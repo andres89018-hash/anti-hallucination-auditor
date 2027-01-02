@@ -526,5 +526,34 @@ class TraceAndLinkTests(unittest.TestCase):
             self.assertNotIn("DEAD_LOCAL_REFERENCE", out)
 
 
+class SkillPackagingTests(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_run_py_launcher(self) -> None:
+        import subprocess
+
+        proc = subprocess.run(
+            [sys.executable, str(self.ROOT / "run.py"), "--help"],
+            capture_output=True, text=True, timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("ahaudit", proc.stdout.lower())
+
+    def test_skill_md_and_plugin_manifest(self) -> None:
+        root_skill = (self.ROOT / "SKILL.md").read_text(encoding="utf-8")
+        self.assertTrue(root_skill.startswith("---\n"))
+        self.assertIn("name: ahaudit", root_skill)
+        self.assertIn("ES:", root_skill)
+        self.assertIn("EN:", root_skill)
+        for rel in ("skills/ahaudit/SKILL.md", ".agents/skills/ahaudit/SKILL.md"):
+            self.assertEqual((self.ROOT / rel).read_text(encoding="utf-8"), root_skill)
+        plugin = json.loads((self.ROOT / ".claude-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(plugin["name"], "anti-hallucination-auditor")
+        self.assertEqual(plugin["version"], __version__)
+        self.assertEqual(plugin["license"], "Apache-2.0")
+        self.assertEqual(plugin["network"], {"hosts": []})
+        self.assertEqual(plugin["skills"], "./skills")
+
+
 if __name__ == "__main__":
     unittest.main()
